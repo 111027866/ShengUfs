@@ -199,6 +199,7 @@ int main()
   }
   // Pipelined reads (caihong DirectUfsData): runs of one caller in flight on several slots, issued before any is awaited.
   {
+    static constexpr uint32_t kPool = (1U << (kRegionSlots - 1)) - 1;
     reset();
     std::array<uint8_t,3*131072> runsOut; runsOut.fill(0);
     UfsReadRun runs[3]={{1,32,runsOut.data()},{33,32,runsOut.data()+131072},{65,32,runsOut.data()+2*131072}};
