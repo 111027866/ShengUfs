@@ -17,6 +17,8 @@ static uint64_t now;
 static unsigned writes, releases;
 static bool dataAcquired;     // a data area was taken back from the device (the descriptor and the request list line are smaller)
 static bool released;
+static bool snoops;           // the device's DMA sees the CPU caches (the memory image itself), as a WB-IS stream of a coherent master
+static bool staleCommand;     // a doorbell rang while the device's memory did not hold the command: it fetches zeros and never answers
 
 static uint64_t io(unsigned op,uint64_t address,uint64_t value,void *bytes)
 {
@@ -24,11 +26,12 @@ static uint64_t io(unsigned op,uint64_t address,uint64_t value,void *bytes)
   if (op==1) {
     ++writes;
     if (address==0x20) registers[address/4]&=~uint32_t(value);
+    else if (address==0x5c) registers[0x58/4]&=uint32_t(value);   // UTRLCLR: a zero bit takes that command off the doorbell
     else if (!(address==0x60 && ((fault==Fault::Stop && !value) || (fault==Fault::Start && value))) &&
              !(address==0x54 && fault==Fault::HighBase)) registers.at(address/4)=uint32_t(value);
     if (address==0x58) {
-      if (gUfsCoherent) { memcpy(device.data(), memory, sizeof(memory)); }
-      else { assert(released); }
+      if (snoops) { memcpy(device.data(), memory, sizeof(memory)); }
+      else if (!gUfsCoherent) { assert(released); }
       released=false;
       // Exactly one doorbell bit, of an even request list entry (RootTransportLayout.h).
       assert(value && !(value&(value-1)));
@@ -38,6 +41,7 @@ static uint64_t io(unsigned op,uint64_t address,uint64_t value,void *bytes)
       // The entry points at this slot's command descriptor.
       const uint8_t *utrd=device.data()+ufsSlotUtrdOffset(slot);
       uint64_t ucd=*reinterpret_cast<const uint32_t *>(utrd+16)|uint64_t(*reinterpret_cast<const uint32_t *>(utrd+20))<<32;
+      if (!snoops && memcmp(utrd,memory+ufsSlotUtrdOffset(slot),32)) { staleCommand=true; return 0; }
       assert(ucd==gHost.phys+ufsSlotUcdOffset(slot));
       if (fault==Fault::Fatal) { registers[0x20/4]=0x20000; return 0; }
       registers[0x58/4]=0;
@@ -69,7 +73,7 @@ static uint64_t io(unsigned op,uint64_t address,uint64_t value,void *bytes)
         rsp[7]=2; rsp[11]=20; rsp[33]=18; rsp[34]=0x70;
         rsp[36]=6; rsp[46]=0x29; rsp[47]=0;
       }
-      if (gUfsCoherent) { memcpy(memory, device.data(), sizeof(memory)); }
+      if (snoops) { memcpy(memory, device.data(), sizeof(memory)); }
     }
   }
   if (op==2 || op==3) {
@@ -84,6 +88,7 @@ static uint64_t io(unsigned op,uint64_t address,uint64_t value,void *bytes)
 }
 static void reset(Fault f=Fault::None)
 {
+  snoops=staleCommand=false;
   fault=f; device.fill(0); registers.fill(0); now=0; writes=releases=0; released=false; dataAcquired=false;
   registers[0x34/4]=1; registers[0x30/4]=15; registers[0x60/4]=1;
   ufs_test_reset(io,0x8cb5e9000);
@@ -176,7 +181,8 @@ int main()
   assert(ufs_test_read(0,1,1,out.data())==0 && lastSlot==0 && ufs_test_free_slots()==1);
   ufs_test_panic(); assert(ufs_test_read(0,1,1,out.data())==0 && lastSlot==0);
   {
-    // Coherent data-path mode: keeps UTRD + UCD cache-maintained (non-poisoning) while skipping dataBytes clean/invalidate.
+    // Coherent WB-IS mode: skips UTRD and dataBytes cache maintenance (matches WB-IS SMMU with 32-byte UTRD stride)
+    // while keeping slot.ucd cleaned on issue; non-coherent cached mode maintains UTRD + UCD + data.
     reset();
     assert(ufs_test_read(0,1,4,out.data())==0);
     const unsigned nonCohReadReleases = releases;
@@ -185,17 +191,89 @@ int main()
     const unsigned beforeNop = releases;
     assert(ufs_test_nop()==0);
     assert(releases - beforeNop == 2); // UTRD + UCD
-    // In coherent mode, dataBytes bypasses cacheCivac/cacheInvalidate completely (2 releases for UTRD + UCD only).
     reset();
-    ufs_test_set_coherent(1);
+    ufs_test_set_coherent(1); snoops=true;
     const unsigned beforeCohNop = releases;
     assert(ufs_test_nop()==0);
-    assert(releases - beforeCohNop == 2); // UTRD + UCD maintained
+    assert(releases - beforeCohNop == 1); // UCD only; UTRD uses WB-IS hardware coherency
     const unsigned beforeCohRd = releases;
     dataAcquired = false;
     assert(ufs_test_read(0,1,4,out.data())==0);
-    assert(releases - beforeCohRd == 2 && !dataAcquired); // UTRD + UCD only; dataBytes clean & invalidate skipped!
+    assert(releases - beforeCohRd == 1 && !dataAcquired); // UCD only; UTRD & dataBytes clean/invalidate skipped!
     ufs_test_set_coherent(0);
+  }
+  // The coherence probe: its page is the data area of the slot it takes, so the device's answer lands there (0x7b + slot 0).
+  {
+    std::array<uint8_t,4096> ref; ref.fill(0x7b);
+    uint8_t *page=memory+ufsSlotDataOffset(0);
+    const auto probe=[&]{return ufs_test_probe_snoop(page,gHost.phys+ufsSlotDataOffset(0),ref.data());};
+    reset(); snoops=true;
+    assert(probe() && gUfsCoherent && !ufs_test_poisoned());
+    assert(!memcmp(page,ref.data(),4096) && ufs_test_nop()==0);
+    // A controller that does not snoop: the probe says so from the data alone. Its own commands must reach the device all the same;
+    // otherwise they time out, quarantine the host and cost the boot.
+    reset();
+    assert(!probe() && !gUfsCoherent);
+    assert(!staleCommand && !ufs_test_poisoned());
+    assert(ufs_test_nop()==0 && ufs_test_read(0,1,4,out.data())==0);
+    // The same when the device answers the probe with an error.
+    reset(Fault::CheckCondition); snoops=true;
+    assert(!probe() && !gUfsCoherent && !ufs_test_poisoned());
+    // A probe command that never completes, or ends in a fatal status with its doorbell still set, quarantines the host. The queue
+    // restart clears the command and the status, lets the caller set up the new list while the queue is stopped, and proves the
+    // transport with a NOP before the quarantine is lifted.
+    for (Fault f: {Fault::Timeout,Fault::Fatal}) {
+      reset(f);
+      assert(!probe() && ufs_test_poisoned() && ufs_test_nop()!=0);
+      fault=Fault::None;
+      bool swapped=false;
+      assert(ufs_test_restart_queue([&]{ swapped=true; assert(!registers[0x60/4] && !registers[0x58/4] && ufs_test_poisoned()); }));
+      assert(swapped && !ufs_test_poisoned() && gHost.ready && registers[0x60/4]==1 && !(registers[0x20/4]&0x20000));
+      assert(!ufs_test_issued() && ufs_test_read(0,1,4,out.data())==0);
+    }
+    // Still broken after the restart, or a queue that will not stop or start: the quarantine stays.
+    reset(Fault::Timeout); assert(!probe());
+    assert(!ufs_test_restart_queue([]{}) && ufs_test_poisoned() && !gHost.ready);
+    for (Fault f: {Fault::Stop,Fault::Start,Fault::HighBase}) {
+      reset(Fault::Timeout); assert(!probe()); fault=f;
+      assert(!ufs_test_restart_queue([]{}) && ufs_test_poisoned() && !gHost.ready);
+    }
+    // Without a fault it is an ordinary restart.
+    reset(); assert(!probe() && ufs_test_restart_queue([]{}) && !ufs_test_poisoned() && ufs_test_nop()==0);
+  }
+  // Pipelined reads (caihong DirectUfsData): runs of one caller in flight on several slots, issued before any is awaited.
+  {
+    static constexpr uint32_t kPool = (1U << (kRegionSlots - 1)) - 1;
+    reset();
+    std::array<uint8_t,3*131072> runsOut; runsOut.fill(0);
+    UfsReadRun runs[3]={{1,32,runsOut.data()},{33,32,runsOut.data()+131072},{65,32,runsOut.data()+2*131072}};
+    const uint64_t staged=gStagedCommands;
+    assert(ufs_test_read_runs(0,runs,3)==0 && gStagedCommands-staged==3);
+    for (unsigned k=0;k<3;++k)   // each run came from its own slot's data area: all three were out together
+      assert(std::all_of(runsOut.begin()+k*131072,runsOut.begin()+(k+1)*131072,[k](uint8_t x){return x==uint8_t(0x7b+k);}));
+    assert(ufs_test_free_slots()==kPool);   // every slot given back
+    // Only one slot free: the first run takes it, the others do not wait for slots this caller holds and are read on their own.
+    reset(); runsOut.fill(0);
+    std::vector<int> held; while (__builtin_popcount(ufs_test_free_slots())>1) held.push_back(ufs_test_slot_take());
+    const unsigned freeSlot=unsigned(__builtin_ctz(ufs_test_free_slots()));
+    assert(ufs_test_read_runs(0,runs,3)==0);
+    assert(std::all_of(runsOut.begin(),runsOut.end(),[freeSlot](uint8_t x){return x==uint8_t(0x7b+freeSlot);}));
+    for (int h: held) ufs_test_slot_give(unsigned(h));
+    assert(ufs_test_free_slots()==kPool);
+    // A run too large for one staged command, and a run answered BUSY once, are read again on their own with hostRead4k's retries.
+    reset(Fault::Busy); busyLeft=1; runsOut.fill(0);
+    UfsReadRun busy[2]={{1,32,runsOut.data()},{33,32,runsOut.data()+131072}};
+    assert(ufs_test_read_runs(0,busy,2)==0 && busyLeft==0);
+    assert(runsOut[0]!=0 && runsOut[131072]!=0 && ufs_test_free_slots()==kPool);
+    reset(); std::vector<uint8_t> big(2*131072,0);
+    UfsReadRun large[1]={{1,64,big.data()}};
+    assert(ufs_test_read_runs(0,large,1)==0 && std::all_of(big.begin(),big.end(),[](uint8_t x){return x==0x7b;}));
+    // Bad runs are refused before anything is issued; a quarantined host fails them.
+    reset(); auto before=writes;
+    UfsReadRun bad[1]={{0xffffffffULL,2,runsOut.data()}};
+    assert(ufs_test_read_runs(0,bad,1)==kIOReturnBadArgument && writes==before);
+    reset(Fault::Fatal);
+    assert(ufs_test_read_runs(0,runs,3)!=0 && ufs_test_poisoned());
   }
   puts("PASS: command slots: per-slot entry, descriptor, tag and data; pool; busy and task-set-full retries; panic slot; one-slot fallback");
   puts("PASS: actual command/queue path; malformed DMA responses, bounds, short reads, sense, quarantine, queue refusal and full-width DMA");

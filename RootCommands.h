@@ -12,6 +12,12 @@ struct UfsSlot {
 // cleaned and invalidated by its own line) or on its own write-combined page (no cache maintenance).
 static UfsSlot gSlotGeom[kSlots];
 static bool gListUncached = false;
+// Hardware IO-coherence fast path (migrated from caihong v110): stays false until NativeUfs
+// passes a 3-round read-only LBA 1 silicon proof at bring-up (opt-out: native-ufs-coherent=0).
+static bool gUfsCoherent = false;
+// Set while that proof runs (hostProbeSnoop): only the data buffer goes without cache maintenance. The request list entry, the command
+// and the response keep theirs, so the probe's own commands work on a controller that turns out not to snoop.
+static bool gUfsProbing = false;
 static int8_t gEntrySlot[32] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
                                  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
 // Doorbell bits of the commands rung and not yet seen complete (read by the completion interrupt), and per slot the completions the
@@ -51,7 +57,8 @@ struct HardwareTransferPort {
   uint32_t doorbell () { seen = hostCompletionCount (slot.index); return (read32 (gHost.hc, 0x58) & slot.bit) ? 1U : 0U; }
   uint32_t interrupt () { return read32 (gHost.hc, 0x20); }
   uint32_t completedOcs () {
-    if (!gListUncached) cacheInvalidate (reinterpret_cast<const uint8_t *> (reinterpret_cast<uintptr_t> (slot.utrd) & ~uintptr_t (63)), 64);
+    if (gUfsCoherent) ufsCoherentAcquire ();
+    else if (!gListUncached) cacheInvalidate (reinterpret_cast<const uint8_t *> (reinterpret_cast<uintptr_t> (slot.utrd) & ~uintptr_t (63)), 64);
     return *reinterpret_cast<volatile uint32_t *> (slot.utrd + 8) & 0xff;
   }
   bool expired () { return mach_absolute_time () >= deadline; }
@@ -85,9 +92,6 @@ struct UfsPrd { uint64_t addr; uint32_t bytes; };
 static constexpr unsigned kMaxPrds = (kUcdStride - kPrdtOffset) / 16;
 static constexpr uint32_t kXferMax = 1U << 20, kPrdMax = 256U << 10;
 static bool gZeroCopy = true;
-// Hardware IO-coherence fast path (migrated from caihong v110): stays false until NativeUfs
-// passes a 3-round read-only LBA 1 silicon proof at bring-up (opt-out: native-ufs-coherent=0).
-static bool gUfsCoherent = false;
 // Data commands by path, for the log: straight to or from the caller's pages, or through the slot's data area with a copy.
 static volatile uint64_t gDirectCommands = 0, gStagedCommands = 0;
 // Commands in flight, for the log: when each slot's doorbell rang (0 while the slot has no command out) and the command's opcode (the
@@ -151,9 +155,9 @@ static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dat
     }
     if (sum != dataBytes) return kIOReturnBadArgument;
   }
-  if (!gListUncached) cacheCivac (slot.utrd, 32);
+  if (!gListUncached && !gUfsCoherent) cacheCivac (slot.utrd, 32);
   cacheCivac (slot.ucd, kPrdtOffset + 16 * (entries ? entries : 1U));
-  if (gUfsCoherent) {
+  if (gUfsCoherent || gUfsProbing) {
     ufsCoherentRelease ();
   } else if (dataBytes) {
     const void *target = prds ? buffer : slot.data;
@@ -195,11 +199,15 @@ static IOReturn hostAwait (const UfsSlot &slot, uint32_t dataBytes, uint64_t dea
     gHost.ready = false;
     return recordTransport (end == UfsTransferEnd::Timeout ? kIOReturnTimeout : kIOReturnIOError, *ocs);
   }
-  cacheInvalidate (slot.ucd, kPrdtOffset);
   if (gUfsCoherent) {
     ufsCoherentAcquire ();
-  } else if (dataBytes && direction != 1) {
-    cacheInvalidate (buffer ? buffer : slot.data, dataBytes);
+  } else {
+    cacheInvalidate (slot.ucd, kPrdtOffset);
+    if (gUfsProbing) {
+      ufsCoherentAcquire ();
+    } else if (dataBytes && direction != 1) {
+      cacheInvalidate (buffer ? buffer : slot.data, dataBytes);
+    }
   }
   gRootDiagnostic.response = loadBe32 (slot.ucd + kRspOffset);
   return recordTransport (*ocs == 0 ? kIOReturnSuccess : kIOReturnIOError, *ocs);
@@ -532,6 +540,81 @@ static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *ds
   return status;
 }
 
+// A pooled slot only when one is free now: never waits, never in a panic. A caller that already holds slots must not queue behind takers
+// that may be waiting for those very slots.
+static bool hostSlotTryTake (UfsSlot *slot, bool *pooled)
+{
+  *pooled = false;
+  if (gHostPanic || gSlotCount < 2) return false;
+  IOLockLock (gSlotLock);
+  if (!gSlotFree) { IOLockUnlock (gSlotLock); return false; }
+  const unsigned index = static_cast<unsigned> (__builtin_ctz (gSlotFree));
+  gSlotFree &= ~(1U << index);
+  const uint32_t busyNow = __atomic_add_fetch (&gSlotsBusy, 1, __ATOMIC_RELAXED);
+  if (busyNow > gSlotsPeak) gSlotsPeak = busyNow;
+  IOLockUnlock (gSlotLock);
+  *pooled = true;
+  *slot = ufsSlot (index);
+  return true;
+}
+
+// Several READ(10)s of one caller in flight together (caihong's pipelined DirectUfsData path): up to kReadPipe runs are issued, each on its
+// own slot, before the first is awaited. The first run waits for a slot as hostRead4k does; the others take only slots free now. A run
+// that cannot go this way (larger than one command, no slot free, its issue or completion failed) is read on its own by hostRead4k, with
+// that path's retries. Every run is checked before anything is issued.
+struct UfsReadRun { uint64_t lba; uint32_t blocks; void *dst; };
+static constexpr unsigned kReadPipe = 4;
+static IOReturn hostReadRuns (uint8_t lun, const UfsReadRun *runs, unsigned count)
+{
+  if (!gHost.ready || (count && !runs)) return kIOReturnBadArgument;
+  for (unsigned i = 0; i < count; ++i) {
+    if (!runs[i].dst || !runs[i].blocks || runs[i].lba > 0xffffffffULL - (runs[i].blocks - 1)) return kIOReturnBadArgument;
+  }
+  IOReturn result = kIOReturnSuccess;
+  UfsPrd prd[kMaxPrds];
+  for (unsigned base = 0; base < count; base += kReadPipe) {
+    const unsigned n = count - base < kReadPipe ? count - base : kReadPipe;
+    UfsSlot slot[kReadPipe];
+    bool pooled[kReadPipe] = {}, inFlight[kReadPipe] = {}, zeroCopy[kReadPipe] = {};
+    uint64_t deadline[kReadPipe] = {};
+    uint32_t scsi[kReadPipe] = {};
+    for (unsigned i = 0; i < n; ++i) {
+      const UfsReadRun &r = runs[base + i];
+      if (r.blocks > kXferMax / 4096) continue;
+      const unsigned prds = hostBuildPrds (r.dst, uint64_t (r.blocks) * 4096, prd);
+      if (!prds && r.blocks > kDataMax / 4096) continue;
+      if (i == 0) slot[i] = hostSlotTake (&pooled[i]);
+      else if (!hostSlotTryTake (&slot[i], &pooled[i])) continue;
+      gRootDiagnostic.lba = r.lba;
+      __atomic_fetch_add (prds ? &gDirectCommands : &gStagedCommands, 1, __ATOMIC_RELAXED);
+      const uint8_t cdb[10] = { 0x28, 0, uint8_t (r.lba >> 24), uint8_t (r.lba >> 16), uint8_t (r.lba >> 8), uint8_t (r.lba),
+                                0, uint8_t (r.blocks >> 8), uint8_t (r.blocks), 0 };
+      if (hostScsiIssue (slot[i], lun, cdb, 10, 2, r.blocks * 4096U, 10000000, &deadline[i], &scsi[i], prds ? prd : nullptr, prds,
+                         prds ? r.dst : nullptr) == kIOReturnSuccess) {
+        inFlight[i] = true;
+        zeroCopy[i] = prds != 0;
+      } else {
+        hostSlotGive (slot[i], pooled[i]);
+      }
+    }
+    for (unsigned i = 0; i < n; ++i) {
+      if (!inFlight[i]) continue;
+      const UfsReadRun &r = runs[base + i];
+      const IOReturn status = hostScsiAwait (slot[i], lun, r.blocks * 4096U, deadline[i], &scsi[i], zeroCopy[i] ? r.dst : nullptr, 2);
+      if (status == kIOReturnSuccess && !zeroCopy[i]) memcpy (r.dst, slot[i].data, r.blocks * 4096U);
+      hostSlotGive (slot[i], pooled[i]);
+      if (status != kIOReturnSuccess) inFlight[i] = false;
+    }
+    for (unsigned i = 0; i < n; ++i) {
+      if (inFlight[i]) continue;
+      const UfsReadRun &r = runs[base + i];
+      const IOReturn status = hostRead4k (lun, r.lba, r.blocks, r.dst);
+      if (status != kIOReturnSuccess && result == kIOReturnSuccess) result = status;
+    }
+  }
+  return result;
+}
+
 // ---- Persistent store and log windows ------------------------------------------------------------------------------
 // The only place this driver writes. At most two windows of 4096-byte LBAs on LUN 0 (the Data store and the diagnostic log),
 // each opened once by its integration after it has proved that the window lies inside the userdata partition and clear of the
@@ -671,3 +754,66 @@ static IOReturn hostRpmbScsi (const uint8_t *cdb, uint32_t cdbLen, unsigned dire
   return status;
 }
 
+// Stop the queue, let `setUp` change what it uses (the request list, the stream's SMMU bank), start it again and prove it with a NOP.
+// RootQueue.h comes before this file. Only for bring-up, after the coherence probe: one command at a time has run, and it is complete or given up on. A command the
+// controller still holds is taken off the doorbell (UTRLCLR, a zero bit clears, as Linux ufshcd_utrl_clear) and the status it left is
+// acknowledged: there is no host controller reset here, so a fatal error the controller does not get over shows in the NOP. The host
+// stays quarantined, or becomes so, unless all of it worked.
+template <class SetUp>
+static bool hostRestartQueue (const char **why, SetUp setUp)
+{
+  gHost.ready = false;
+  gHost.poisoned = true;
+  const uint32_t stuck = read32 (gHost.hc, 0x58);
+  if (stuck) {
+    hostWrite (0x5c, ~stuck);
+    if (!hostWaitRegister (0x58, 0xffffffffU, 0)) {
+      recordTransport (kIOReturnTimeout, 15);
+      *why = "request list clear";
+      return false;
+    }
+  }
+  hostWrite (0x20, read32 (gHost.hc, 0x20));
+  __atomic_store_n (&gOutstanding, 0U, __ATOMIC_RELEASE);
+  if (!hostStopQueue (why)) return false;
+  setUp ();
+  if (!hostStartQueue (why)) return false;
+  gHost.poisoned = false;
+  gHost.ready = true;
+  if (hostNop () != kIOReturnSuccess) {
+    gHost.ready = false;
+    gHost.poisoned = true;
+    *why = "NOP OUT after a queue restart";
+    return false;
+  }
+  return true;
+}
+
+// Whether the controller's DMA snoops the CPU caches: read LBA 1 three times into a page (`probe`, one physical page at `phys`) whose
+// cache lines the CPU has just dirtied, with no maintenance of that page (gUfsProbing), and compare with the block read before (`ref`).
+// gUfsCoherent is set only at the end. False with the host not quarantined: the commands worked, the data did not come through the caches.
+template <class Faulted>
+static bool hostProbeSnoop (uint8_t *probe, uint64_t phys, const uint8_t *ref, Faulted faulted)
+{
+  const uint8_t fills[3] = { 0x5A, 0xA5, 0x3C };
+  bool ok = true;
+  gUfsCoherent = false;
+  gUfsProbing = true;
+  for (unsigned r = 0; ok && r < 3; ++r) {
+    // Dirty every 64-byte cache line in CPU L1/L2 without cleaning to DRAM.
+    memset (probe, fills[r], 4096);
+    ufsCoherentRelease ();
+    const UfsPrd prd = { phys, 4096U };
+    bool pooled = false;
+    const UfsSlot slot = hostSlotTake (&pooled);
+    const uint8_t cdb[10] = { 0x28, 0, 0, 0, 0, 1, 0, 0, 1, 0 };
+    uint32_t scsi = 0;
+    const IOReturn st = hostScsiDir (slot, 0, cdb, 10, 2U, 4096U, 1000000U, &scsi, &prd, 1U, probe);
+    hostSlotGive (slot, pooled);
+    if (st != kIOReturnSuccess || scsi != 0 || faulted () || memcmp (probe, ref, 4096) != 0) ok = false;
+  }
+  gUfsProbing = false;
+  if (!ok) cacheCivac (probe, 4096);
+  gUfsCoherent = ok && !gHost.poisoned;
+  return gUfsCoherent;
+}

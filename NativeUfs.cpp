@@ -402,13 +402,13 @@ static uintptr_t gExtraSmmu, gExtraCb;
 static unsigned gExtraBank;
 
 static void smmuBypassStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &keep, uint32_t *report,
-                              uint64_t dma, uint64_t bytes)
+                              uint64_t dma, uint64_t bytes, unsigned startFromTop = 0)
 {
   uintptr_t smmu = mapPhys (0x15000000ULL, 0xd0000, keep);
   if (!smmu) {
     panic ("NATIVE_UFS smmu: map failed");
   }
-  UfsSmmuPlan plan = planUfsSmmu (stream, dma, bytes, [smmu](unsigned offset) { return read32 (smmu, offset); });
+  UfsSmmuPlan plan = planUfsSmmu (stream, dma, bytes, [smmu](unsigned offset) { return read32 (smmu, offset); }, startFromTop);
   gRootDiagnostic.smmuId1 = read32 (smmu, 0x24);
   gRootDiagnostic.smmuId2 = read32 (smmu, 0x28);
   gRootDiagnostic.smmuSlot = plan.slot;
@@ -1157,7 +1157,7 @@ extern "C" void native_ufs_set_spin (uint32_t us) { gSpinUs = us; }
 // Under bare SMMU bypass (CB_SCTLR=0, CBAR=0x10000), SM8550 UFS stream 0x60 does not snoop CPU caches.
 // Enabling Stage-1 1 GiB WB-IS blocks (MAIR0=0xff, SH=IS, CBAR=0x1f300) matches Linux arm-smmu for
 // dma-coherent ufshc@1d84000. ATOS verifies translation before any UFS command; slot.ucd stays cleaned;
-// any failure rolls back atomically to SCTLR=0 bypass with zero poisoning.
+// any failure goes back to SCTLR=0 bypass through a queue restart (hostRestartQueue), with the request list uncached.
 // gUfsCoherentProbed: 0=not run, 1=proven coherent, -1=ref/alloc fail, -2=disabled, -3=stage1/ATOS fail, -4=snoop mismatch.
 static volatile int32_t gUfsCoherentProbed = 0;
 static uint32_t gUfsSmmuBank = 0xffffffffU;
@@ -1242,6 +1242,7 @@ static bool enableUfsStage1Coherent (uint64_t probePhys)
   if (ok && !(idr0 & (1U << 26))) {
     ok = ufsAtosCheck (cb, 0xd0000000ULL) &&
          ufsAtosCheck (cb, gHost.phys) &&
+         (!gUtrlPhys || ufsAtosCheck (cb, gUtrlPhys)) &&
          ufsAtosCheck (cb, probePhys) &&
          ((read32 (cb, 0x58) & kUfsSmmuFaults) == 0);
   }
@@ -1254,70 +1255,78 @@ static bool enableUfsStage1Coherent (uint64_t probePhys)
   return true;
 }
 
-static void probeUfsCoherence (void)
+static bool ufsCoherenceWanted (void)
 {
   uint32_t wanted = 1;
-  if (PE_parse_boot_argn ("native-ufs-coherent", &wanted, sizeof (wanted)) && wanted == 0) {
+  if (PE_parse_boot_argn ("native-ufs-coherent", &wanted, sizeof (wanted)) && wanted == 0) return false;
+  return true;
+}
+
+static uint8_t *gListCached = nullptr;   // the request list page while the CPU maps it cached (it waits for, or has, the coherence proof)
+static void hostListUncached (unsigned regionSlots, unsigned entries, bool wide);
+
+// Decide how the storage stream's DMA and the CPU caches go together, as the last step of bring-up that may fail: prove that the
+// controller snoops them under stage 1 and leave maintenance out, or go back to the SMMU bypass with the request list uncached.
+// False only when the host is unusable afterwards (*why).
+static bool probeUfsCoherence (unsigned regionSlots, unsigned entries, bool wide, const char **why)
+{
+  if (!ufsCoherenceWanted ()) {
     gUfsCoherent = false;
     gUfsCoherentProbed = -2;
-    return;
+    return true;   // the request list was set up for it
   }
-  if (!gHost.ready || !gZeroCopy) return;
-  uint8_t *ref = static_cast<uint8_t *> (IOMalloc (4096));
-  if (!ref) return;
-  if (hostRead4k (0, 1, 1, ref) != kIOReturnSuccess || memcmp (ref, "EFI PART", 8) != 0) {
-    IOFree (ref, 4096);
-    gUfsCoherentProbed = -1;
-    return;
+  uint8_t *ref = gZeroCopy ? static_cast<uint8_t *> (IOMalloc (4096)) : nullptr;
+  bool haveRef = false;
+  if (ref) {
+    haveRef = hostRead4k (0, 1, 1, ref) == kIOReturnSuccess && memcmp (ref, "EFI PART", 8) == 0;
+    if (gHost.poisoned) {   // the transport failed before anything was changed: nothing to go back to
+      IOFree (ref, 4096);
+      *why = "coherence reference read";
+      return false;
+    }
   }
   IOBufferMemoryDescriptor *dma = IOBufferMemoryDescriptor::inTaskWithOptions (
     kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
     static_cast<IOOptionBits> (kIOMemoryMapperNone), 4096, 4096);
-  if (!dma) {
-    IOFree (ref, 4096);
-    gUfsCoherentProbed = -1;
-    return;
-  }
-  uint8_t *probe = static_cast<uint8_t *> (dma->getBytesNoCopy ());
+  uint8_t *probe = dma ? static_cast<uint8_t *> (dma->getBytesNoCopy ()) : nullptr;
   IOByteCount segLen = 0;
-  const uint64_t phys = dma->getPhysicalSegment (0, &segLen, kIOMemoryMapperNone);
-  bool ok = (probe && phys && !(phys & 4095) && segLen >= 4096 && phys < gDmaLimit);
-  bool stage1Enabled = false;
-  if (ok) {
-    stage1Enabled = enableUfsStage1Coherent (phys);
-    if (!stage1Enabled) {
-      gUfsCoherent = false;
-      gUfsCoherentProbed = -3;
-      dma->release ();
-      IOFree (ref, 4096);
-      return;
+  const uint64_t phys = dma ? dma->getPhysicalSegment (0, &segLen, kIOMemoryMapperNone) : 0;
+  int32_t outcome = -1;
+  bool stage1 = false;
+  if (haveRef && probe && phys && !(phys & 4095) && segLen >= 4096 && phys < gDmaLimit) {
+    if (gListCached) cacheCivac (gListCached, 4096);
+    stage1 = enableUfsStage1Coherent (phys);
+    outcome = !stage1 ? -3 :
+      hostProbeSnoop (probe, phys, ref, [] { return (read32 (gHost.cb, 0x58) & kUfsSmmuFaults) != 0; }) ? 1 : -4;
+  }
+  // A command that was given up on may still write this page.
+  const bool abandoned = gHost.poisoned;
+  if (dma && !abandoned) dma->release ();
+  bool usable = true;
+  if (outcome != 1 && (stage1 || gListCached)) {   // otherwise nothing depends on the proof: bypass, and region A's list
+    usable = hostRestartQueue (why, [=] {
+      if (stage1) {
+        ufsSmmuRollbackBypass (gHost.cb);
+        if (gUfsSmmuTable) { gUfsSmmuTable->release (); gUfsSmmuTable = nullptr; }
+      }
+      hostListUncached (regionSlots, entries, wide);
+    });
+    // The NOP moved no data: the same block has to read the same again before anything is mounted from here.
+    uint8_t *again = usable && haveRef ? static_cast<uint8_t *> (IOMalloc (4096)) : nullptr;
+    if (again) {
+      if (hostRead4k (0, 1, 1, again) != kIOReturnSuccess || memcmp (again, ref, 4096) != 0) {
+        gHost.ready = false;
+        gHost.poisoned = true;
+        *why = "read after the coherence fallback";
+        usable = false;
+      }
+      IOFree (again, 4096);
     }
+    if (usable) __atomic_store_n (&gPoisonLatched, 0U, __ATOMIC_RELEASE);
   }
-  const uint8_t fills[3] = { 0x5A, 0xA5, 0x3C };
-  gUfsCoherent = true;
-  for (unsigned r = 0; ok && r < 3; ++r) {
-    // Dirty every 64-byte cache line in CPU L1/L2 without cleaning to DRAM; slot.ucd stays cleaned.
-    memset (probe, fills[r], 4096);
-    ufsCoherentRelease ();
-    const UfsPrd prd = { phys, 4096U };
-    bool pooled = false;
-    const UfsSlot slot = hostSlotTake (&pooled);
-    const uint8_t cdb[10] = { 0x28, 0, 0, 0, 0, 1, 0, 0, 1, 0 };
-    uint32_t scsi = 0;
-    const IOReturn st = hostScsiDir (slot, 0, cdb, 10, 2U, 4096U, 1000000U, &scsi, &prd, 1U, probe);
-    hostSlotGive (slot, pooled);
-    const bool fsrClean = (read32 (gHost.cb, 0x58) & kUfsSmmuFaults) == 0;
-    if (st != kIOReturnSuccess || scsi != 0 || !fsrClean || memcmp (probe, ref, 4096) != 0) ok = false;
-  }
-  if (!ok && probe) cacheCivac (probe, 4096);
-  gUfsCoherent = ok && !gHost.poisoned;
-  if (!gUfsCoherent && stage1Enabled) {
-    ufsSmmuRollbackBypass (gHost.cb);
-    if (gUfsSmmuTable) { gUfsSmmuTable->release (); gUfsSmmuTable = nullptr; }
-  }
-  gUfsCoherentProbed = gUfsCoherent ? 1 : -4;
-  dma->release ();
-  IOFree (ref, 4096);
+  if (ref) IOFree (ref, 4096);
+  gUfsCoherentProbed = outcome;
+  return usable;
 }
 
 static void hostEnableInterrupt (void)
@@ -1333,12 +1342,56 @@ static void hostEnableInterrupt (void)
   native_ufs_irq_mode = 1;
 }
 
+// T2: UFSHCI Auto-Hibern8 (AHIT reg 0x18). Hardware enters/exits HIBERN8 transparently on idle/doorbell
+// without software intervention when CAP bit 23 is set. Gated by native-ufs-ah8=<ms> and kern.unixnu_ufs_ah8.
+static volatile uint32_t gUfsAh8Cap = 0;
+static volatile uint32_t gUfsAh8Ms = 0;
+static volatile uint32_t gUfsAh8Reg = 0;
+static void hostConfigureAutoHibern8 (void)
+{
+  if (!gHost.hc) return;
+  const uint32_t cap = read32 (gHost.hc, 0x00);
+  const bool supported = (cap & kUfsCapAutoHibern8) != 0U;
+  __atomic_store_n (&gUfsAh8Cap, supported ? 1U : 0U, __ATOMIC_RELEASE);
+  uint32_t ah8Ms = 0;
+  PE_parse_boot_argn ("native-ufs-ah8", &ah8Ms, sizeof (ah8Ms));
+  if (ah8Ms > kUfsAhitMaxMs) ah8Ms = kUfsAhitMaxMs;
+  if (supported && ah8Ms > 0U) {
+    const uint32_t enc = ufsAhitEncodeMs (ah8Ms);
+    write32 (gHost.hc, 0x18, enc);
+    __asm__ volatile ("dsb sy" ::: "memory");
+    const uint32_t rb = read32 (gHost.hc, 0x18);
+    __atomic_store_n (&gUfsAh8Reg, rb, __ATOMIC_RELEASE);
+    __atomic_store_n (&gUfsAh8Ms, ufsAhitDecodeMs (rb), __ATOMIC_RELEASE);
+  } else {
+    const uint32_t rb = read32 (gHost.hc, 0x18);
+    __atomic_store_n (&gUfsAh8Reg, rb, __ATOMIC_RELEASE);
+    __atomic_store_n (&gUfsAh8Ms, ufsAhitDecodeMs (rb), __ATOMIC_RELEASE);
+  }
+}
+extern "C" int native_ufs_ah8_control (int set, int value)
+{
+  if (!gHost.ready || gHost.poisoned || !gHost.hc || !gHost.lock) return -1;
+  if (!set) return static_cast<int> (__atomic_load_n (&gUfsAh8Ms, __ATOMIC_ACQUIRE));
+  if (value < 0 || value > static_cast<int> (kUfsAhitMaxMs)) return -2;
+  if (__atomic_load_n (&gUfsAh8Cap, __ATOMIC_ACQUIRE) == 0U) return -3;
+  const uint32_t enc = ufsAhitEncodeMs (static_cast<uint32_t> (value));
+  IOLockLock (gHost.lock);
+  write32 (gHost.hc, 0x18, enc);
+  __asm__ volatile ("dsb sy" ::: "memory");
+  const uint32_t rb = read32 (gHost.hc, 0x18);
+  IOLockUnlock (gHost.lock);
+  __atomic_store_n (&gUfsAh8Reg, rb, __ATOMIC_RELEASE);
+  __atomic_store_n (&gUfsAh8Ms, ufsAhitDecodeMs (rb), __ATOMIC_RELEASE);
+  return 0;
+}
+
 // The request list on a write-combined page of its own (RootTransportLayout.h): every entry serves a slot, and region A's slots use
 // entries 0..n-1. With 32 entries and region A's 16 slots, region B adds slots 16..31. Any refusal (allocation, address beyond the
 // stream's bypass width or 32 bits without 64-bit addressing, mapping) keeps region A's list and entries 0, 2, ...
 static OSSharedPtr<IOMemoryMap> gListMap;
 static IOBufferMemoryDescriptor *gListDma, *gRegionB;
-extern "C" volatile uint32_t native_ufs_list_mode = 0;   // 0 list in region A (entry 2s), 1 own write-combined page, 2 also region B
+extern "C" volatile uint32_t native_ufs_list_mode = 0;   // 0 list in region A (entry 2s), 1 own request-list page, 2 also region B
 static bool hostReachable (uint64_t phys, uint64_t bytes, bool wide)
 {
   if (!wide && phys + bytes > 0x100000000ULL) return false;
@@ -1367,23 +1420,33 @@ static IOBufferMemoryDescriptor *hostContiguous (uint32_t bytes, IOOptionBits ca
   cacheCivac (*virt, bytes);
   return dma;
 }
-static void hostSlotsUpgrade (unsigned regionSlots, unsigned entries, bool wide)
+static void hostSlotsUpgrade (unsigned regionSlots, unsigned entries, bool wide, bool useWc)
 {
   if (gListDma || regionSlots < 2 || entries < regionSlots) return;
+  // When Stage-1 WB-IS coherence is enabled (default), UTRL MUST remain Normal WB-IS (gListCached)
+  // with no Write-Combine alias: a WC alias creates a mismatched memory attribute with the WB-IS
+  // SMMU mapping so UFS can snoop a stale zero cache line from the kernel's WB linear map.
+  // useWc (no coherence): the page is write-combined from its allocation on. A cached page cannot be turned into one later through
+  // createMappingInTask: a kernel_task mapping of a kernel_task buffer is the buffer's own address, whatever cache mode is asked for
+  // (IOGeneralMemoryDescriptor::doMap).
   uint8_t *cached = nullptr; uint64_t listPhys = 0;
-  IOBufferMemoryDescriptor *list = hostContiguous (4096, kIOMapWriteCombineCache, wide, &cached, &listPhys);
+  IOBufferMemoryDescriptor *list = hostContiguous (4096, useWc ? kIOMapWriteCombineCache : 0, wide, &cached, &listPhys);
   if (!list) return;
-  OSSharedPtr<IOMemoryMap> map (list->createMappingInTask (kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache), OSNoRetain);
-  uint8_t *listVirt = map ? reinterpret_cast<uint8_t *> (map->getVirtualAddress ()) : nullptr;
-  if (!listVirt) { list->release (); return; }
-  for (unsigned i = 0; i < 4096; ++i) listVirt[i] = 0;
-  __asm__ volatile ("dsb sy" ::: "memory");
-  gListDma = list; gListMap = map; gUtrlPhys = listPhys;
+  uint8_t *listVirt = cached;
+  if (useWc) {
+    OSSharedPtr<IOMemoryMap> map (list->createMappingInTask (kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache), OSNoRetain);
+    listVirt = map ? reinterpret_cast<uint8_t *> (map->getVirtualAddress ()) : nullptr;
+    if (!listVirt) { list->release (); return; }
+    for (unsigned i = 0; i < 4096; ++i) listVirt[i] = 0;
+    __asm__ volatile ("dsb sy" ::: "memory");
+    gListMap = map;
+  }
+  gListDma = list; gListCached = useWc ? nullptr : cached; gUtrlPhys = listPhys;
   for (unsigned e = 0; e < 32; ++e) gEntrySlot[e] = -1;
   for (unsigned s = 0; s < regionSlots; ++s)
     hostSlotGeometry (s, listVirt + 32 * s, s, gHost.virt + ufsSlotUcdOffset (s), gHost.phys + ufsSlotUcdOffset (s),
                       gHost.virt + ufsSlotDataOffset (s), gHost.phys + ufsSlotDataOffset (s));
-  gListUncached = true;
+  gListUncached = useWc;
   unsigned total = regionSlots;
   native_ufs_list_mode = 1;
   uint8_t *b = nullptr; uint64_t bPhys = 0;
@@ -1396,6 +1459,20 @@ static void hostSlotsUpgrade (unsigned regionSlots, unsigned entries, bool wide)
   }
   hostSlotsInit (total, gHost.lock);
   native_ufs_slots = gSlotCount;
+}
+// With the queue stopped: give up a cached request list page for a write-combined one. Two of its entries share a cache line, which only
+// a snooping controller can take with commands of both in flight. Without such a page the list is region A's again, one entry per line.
+static void hostListUncached (unsigned regionSlots, unsigned entries, bool wide)
+{
+  if (!gListCached) return;
+  if (gRegionB) { gRegionB->release (); gRegionB = nullptr; }
+  gListDma->release (); gListDma = nullptr; gListCached = nullptr;
+  gUtrlPhys = 0;
+  hostSlotGeometryRegionA (regionSlots);
+  hostSlotsInit (regionSlots, gHost.lock);
+  native_ufs_slots = gSlotCount;
+  native_ufs_list_mode = 0;
+  hostSlotsUpgrade (regionSlots, entries, wide, true);
 }
 
 // Bring the live controller up for reading: map, SMMU pass-through for the UFS stream, take over
@@ -1464,7 +1541,9 @@ static bool hostBringUp (const char **why)
   uint32_t report[3] = { 0, 0, 0 };
   gRootDiagnostic.stage = "SMMU and request list";
   if (!hostStopQueue (why)) return false;
-  smmuBypassStream (0x60, gHost.smmuMap, report, gHost.phys, gHost.dmaBytes);
+  // Reserve top context bank (banks - 1) exclusively for SmmuBypass.h shared bypass streams
+  // (TouchProbe, AudioProbe, BluetoothProbe); UFS and Wi-Fi take dedicated Stage-1 banks from banks - 2 downward.
+  smmuBypassStream (0x60, gHost.smmuMap, report, gHost.phys, gHost.dmaBytes, 1);
   gHost.smmu = gHost.smmuMap->getVirtualAddress ();
   // The board's WiFi endpoint (wifi=2 or more) needs a pass-through stream of its own, set up here with the same code and at the same moment as the
   // storage stream: the registers of the stream matching group are not safe to touch from another thread later (a read of the first one never returned).
@@ -1472,7 +1551,7 @@ static bool hostBringUp (const char **why)
   if (PE_parse_boot_argn ("wifi", &wifi, sizeof (wifi)) && wifi >= 2) {
     static OSSharedPtr<IOMemoryMap> extraMap;   // kept: the fault registers are read from it later
     uint32_t extraReport[3] = { 0, 0, 0 };
-    smmuBypassStream (0x1401, extraMap, extraReport, 0x9c900000ULL, 8ULL << 20);
+    smmuBypassStream (0x1401, extraMap, extraReport, 0x9c900000ULL, 8ULL << 20, 1);
     // The endpoint only produces 32-bit addresses and the memory here is above 4 GiB: give its context bank a stage 1 table (4 KiB granule,
     // 32-bit input, L1 -> L2 with 2 MiB blocks) that maps kExtraIova upward onto one contiguous buffer. Own bank only: refused when it is the storage's.
     // Mainline ath12k owns firmware memory, CE, DP refill and monitor rings.
@@ -1659,7 +1738,7 @@ static bool hostBringUp (const char **why)
     }
     gDmaLimit = limit;
   }
-  hostSlotsUpgrade (regionSlots, entries, wide);
+  hostSlotsUpgrade (regionSlots, entries, wide, !ufsCoherenceWanted ());
   if (!hostStartQueue (why)) return false;
   gRootDiagnostic.stage = "NOP OUT";
   // NOP OUT proves the transport before touching the SCSI layer.
@@ -1694,8 +1773,12 @@ static bool hostBringUp (const char **why)
     uint32_t scsi = 0;
     if (hostScsi (0, tur, 6, false, 0, 200000, &scsi) == kIOReturnSuccess) {
       gHost.ready = true;
-      probeUfsCoherence ();
+      if (!probeUfsCoherence (regionSlots, entries, wide, why)) {
+        gHost.ready = false;
+        return false;
+      }
       hostEnableInterrupt ();
+      hostConfigureAutoHibern8 ();
       return true;
     }
     if (gHost.poisoned) break;
@@ -1834,6 +1917,32 @@ extern "C" int native_ufs_store_read (uint64_t rel, uint32_t blocks, void *dst)
     blocks -= chunk;
   }
   storeAccount (&native_ufs_store_rd_ops, &native_ufs_store_rd_ticks, t0, 'r', asked);
+  return ok;
+}
+
+// Several runs of the store window read together (RamBlock's long changed runs): each run's 4096-byte blocks relative to the window, as
+// native_ufs_store_read takes them; ShengUfs keeps up to kReadPipe of them in flight (hostReadRuns). Returns 1 when every run was read.
+struct NativeUfsStoreRun { uint64_t rel; uint32_t blocks; void *dst; };
+// 1: runs in flight together; 0 (kern.unixnu_ufs_readv): one after another, as native_ufs_store_read reads them.
+extern "C" volatile uint32_t native_ufs_readv_enabled = 1;
+extern "C" int native_ufs_store_readv (const NativeUfsStoreRun *runs, uint32_t count)
+{
+  if (!gStoreRegionBlocks || !runs || !count || count > 16) return 0;
+  if (!__atomic_load_n (&native_ufs_readv_enabled, __ATOMIC_ACQUIRE)) {
+    for (uint32_t i = 0; i < count; ++i) if (!native_ufs_store_read (runs[i].rel, runs[i].blocks, runs[i].dst)) return 0;
+    return 1;
+  }
+  UfsReadRun abs[16];
+  uint32_t total = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const NativeUfsStoreRun &r = runs[i];
+    if (!r.dst || !r.blocks || r.rel >= gStoreRegionBlocks || r.blocks > gStoreRegionBlocks - r.rel) return 0;
+    abs[i] = UfsReadRun{gStoreRegionFirst + r.rel, r.blocks, r.dst};
+    total += r.blocks;
+  }
+  const uint64_t t0 = mach_absolute_time ();
+  const int ok = hostReadRuns (0, abs, count) == kIOReturnSuccess ? 1 : 0;
+  storeAccount (&native_ufs_store_rd_ops, &native_ufs_store_rd_ticks, t0, 'r', total);
   return ok;
 }
 
@@ -2818,7 +2927,7 @@ extern "C" void native_ufs_stats_text (char *out, size_t size)
   }
   snprintf (out, size, "UFS direct=%llu staged=%llu busy=%llu long=%c/%u pauses=%llu/%lluus spins=%llu/%lluus yields=%llu "
             "done=%llu/%llu/%llu/%llu/%llu old=%llu/%x/%u takers=%u poison=%u/%x/%x irqs=%llu sleeps=%llu wakes=%llu/%lluus "
-            "max=%lluus timeouts=%llu win=%llu/%lluM/%llums wait=%llu/%llums vb=%llu vt=%llu/%llu/%llu/%llu/%llu/%llu vtc=%llu/%llu coh=%u/%d",
+            "max=%lluus timeouts=%llu win=%llu/%lluM/%llums wait=%llu/%llums vb=%llu vt=%llu/%llu/%llu/%llu/%llu/%llu vtc=%llu/%llu coh=%u/%d ah8=%u/%ums/0x%x",
             count (gDirectCommands), count (gStagedCommands), count (gBusyRetries), kind ? static_cast<char> (kind) : '-',
             __atomic_load_n (&gStoreMaxBlocks, __ATOMIC_RELAXED), count (gWaitPauses), us (count (gWaitPauseTicks)),
             static_cast<unsigned long long> (spins), us (spinTicks), count (gWaitYields), count (gWaitRange[0]), count (gWaitRange[1]),
@@ -2829,7 +2938,10 @@ extern "C" void native_ufs_stats_text (char *out, size_t size)
             us (count (gIrqWakeMaxTicks)), count (gIrqTimeouts), count (gWindowRequests), count (gWindowBytes) >> 20,
             us (count (gWindowTicks)) / 1000, count (gBounceWaits), us (count (gBounceWaitTicks)) / 1000, verified,
             vtHits, vtMisses, vtReads, vtEvictions, vtWaits, vtFailures, vtPages, vtWiredKiB,
-            gUfsCoherent ? 1U : 0U, static_cast<int> (gUfsCoherentProbed));
+            gUfsCoherent ? 1U : 0U, static_cast<int> (gUfsCoherentProbed),
+            __atomic_load_n (&gUfsAh8Cap, __ATOMIC_RELAXED),
+            __atomic_load_n (&gUfsAh8Ms, __ATOMIC_RELAXED),
+            __atomic_load_n (&gUfsAh8Reg, __ATOMIC_RELAXED));
 }
 
 void NativeUfsBlock::free ()
