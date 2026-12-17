@@ -46,6 +46,7 @@ extern "C" {
 #include "TransferPoll.h"
 #include "CompletionWait.h"
 #include "SmmuTakeover.h"
+#include "WriteBooster.h"
 
 static UfsRootDiagnostics gRootDiagnostic;
 static bool gRootDiagnosticEnabled;
@@ -312,12 +313,24 @@ extern "C" volatile uint32_t native_ufs_extra_atos[8];
 extern "C" volatile uint32_t native_ufs_dpu_smmu[24];
 extern "C" volatile uint32_t native_ufs_dpu_state;
 extern "C" volatile uint32_t native_ufs_dpu_check[8];
-// The display bank's stage 1 table: L1, then L2 for the first GiB, then kDpuSlots * kDpuSlotTables L3 tables (one per 2 MiB of a slot).
-constexpr uint32_t kDpuWindow = 0x10000000U, kDpuSlots = 4, kDpuSlotBytes = 32U << 20, kDpuSlotTables = kDpuSlotBytes >> 21;
+// The display bank's stage 1 table: L1 (page 0), L2[0] (page 1), L2[1] (page 2), then 16 x 32 L3 tables (16 x 64 MiB
+// at 0x10000000..0x50000000). L1[2] and L1[3] stay 1 GiB identity blocks (preserving sheng splash 0xb8000000..0xbab00000
+// and any board splash in 0x80000000..0xffffffff). Backing buffer size and alignment round up to CPU PAGE_SIZE (16K/4K).
+constexpr uint32_t kDpuWindow = kDpuSmmuWindow, kDpuSlots = kDpuSmmuSlots;
+constexpr uint32_t kDpuSlotBytes = kDpuSmmuSlotBytes, kDpuSlotTables = kDpuSmmuSlotTables;
 static uint64_t *gDpuTables;
+static uintptr_t gDpuSmmuBase;
 static uintptr_t gDpuCb;
 static IOLock *gDpuLock;
 static uintptr_t gDpuLiveCb;
+static uint32_t gDpuBank;
+static uint32_t gDpuSmrSlot;
+static uint32_t gDpuSmrValue;
+static uint64_t gDpuL1Pa;
+static uint32_t gDpuOutputSize;
+static bool gDpuColdBind;
+static uint32_t gDpuSlotPages[kDpuSmmuSlots];
+static uint32_t gDpuTlbStats[3]; // [0]=range TLBIVA, [1]=full TLBIALL, [2]=rearm
 // FSR fault bits (TF .. UUT, SS, MULTI); 0x600 is the format field.
 constexpr uint32_t kDpuFaults = 0xc00001feU;
 static void dpuClean (const void *start, size_t length)
@@ -326,43 +339,88 @@ static void dpuClean (const void *start, size_t length)
     __asm__ volatile ("dc civac, %0" :: "r" (static_cast<const uint8_t *> (start) + off) : "memory");
   __asm__ volatile ("dsb sy" ::: "memory");
 }
-static bool dpuTlbFlush (uintptr_t cb)
+static bool dpuTlbSync (uintptr_t cb)
 {
-  write32 (cb, 0x618, 0); write32 (cb, 0x7f0, 0);   // TLBIALL, TLBSYNC
+  write32 (cb, 0x7f0, 0);   // TLBSYNC
   __asm__ volatile ("dsb sy" ::: "memory");
   for (unsigned spin = 0; spin < 100000; ++spin) if (!(read32 (cb, 0x7f4) & 1)) return true;
   return false;
 }
-static void dpuEnable (uintptr_t smmu, uintptr_t cb, uint32_t bank, uint32_t oldSctlr)
+static bool dpuTlbFlush (uintptr_t cb)
 {
-  (void) smmu;
-  const size_t bytes = (2 + kDpuSlots * kDpuSlotTables) * 4096;
+  write32 (cb, 0x618, 0);   // TLBIALL
+  const bool ok = dpuTlbSync (cb);
+  if (ok) ++gDpuTlbStats[1];
+  return ok;
+}
+static bool dpuTlbFlushRange (uintptr_t cb, uint32_t iova, uint32_t pages)
+{
+  if (pages == 0U) return true;
+  if (pages > kDpuSmmuTlbRangeLimit) return dpuTlbFlush (cb);
+  for (uint32_t p = 0; p < pages; ++p) {
+    const uint32_t va = iova + p * 4096U;
+    write32 (cb, 0x600, va >> 12);   // CB_TLBIVA (32-bit IOVA, ASID 0)
+    write32 (cb, 0x604, 0);
+  }
+  const bool ok = dpuTlbSync (cb);
+  if (ok) ++gDpuTlbStats[0];
+  return ok;
+}
+static void dpuEnable (uintptr_t smmu, uintptr_t cb, uint32_t bank, uint32_t smrSlot, uint32_t smrVal, uint32_t oldSctlr)
+{
+  const uint32_t id2 = read32 (smmu, 0x28);
+  const uint32_t outputSize = (id2 >> 4) & 15U;
+  const unsigned paBits = ufsSmmuAddressBits (outputSize);
+  const uint64_t paLimit = (paBits && paBits < 64U) ? (1ULL << paBits) : ~0ULL;
+  const size_t bytes = dpuSmmuTableBytes (PAGE_SIZE);
   IOBufferMemoryDescriptor *tables = IOBufferMemoryDescriptor::inTaskWithOptions (
-    kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
-    static_cast<IOOptionBits> (kIOMemoryMapperNone), bytes, 4096);
+    kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryMapperNone),
+    bytes, PAGE_SIZE);
   gDpuLock = IOLockAlloc ();
-  if (!tables || !gDpuLock) {native_ufs_dpu_state = 0xdead0002U; return;}
-  uint64_t *l1 = static_cast<uint64_t *> (tables->getBytesNoCopy ()), *l2 = l1 + 512;
-  const uint64_t pa = tables->getPhysicalSegment (0, nullptr, kIOMemoryMapperNone);
+  if (!tables || !gDpuLock) {
+    if (tables) tables->release ();
+    native_ufs_dpu_state = 0xdead0002U;
+    return;
+  }
+  uint64_t *l1 = static_cast<uint64_t *> (tables->getBytesNoCopy ());
+  auto page = [&] (unsigned index) -> uint64_t {
+    IOByteCount length = 0;
+    const uint64_t pa = tables->getPhysicalSegment (static_cast<IOByteCount> (index) * 4096U, &length, kIOMemoryMapperNone);
+    return length >= 4096U && pa != 0ULL && !(pa & 4095ULL) && pa < paLimit ? pa : 0ULL;
+  };
+  bool valid = l1 != nullptr && outputSize <= 5U && paBits >= 36U;
+  for (unsigned i = 0; valid && i < kDpuSmmuTablePages; ++i) valid = page (i) != 0ULL;
+  if (!valid) {
+    tables->release ();
+    IOLockFree (gDpuLock);
+    gDpuLock = nullptr;
+    native_ufs_dpu_state = 0xdead0002U;
+    return;
+  }
   bzero (l1, bytes);
+  const uint64_t pa = page (0);
   // Normal non-cacheable (attribute 0 = 0x44), not shareable, access flag, readable and writable at both privilege levels.
   const uint64_t attrs = (1ULL << 10) | (1ULL << 6);
-  // i564: the first fetch faulted at once with FSYNR0 level 0, so the walk may start at level 0 although T0SZ 32 means level 1. One table
-  // serves every level: [0] points back at itself (level 0 -> level 1, level 1 -> level 2 for the window), [2] and [3] are the 1 GiB
-  // blocks, [128 + t] the window's level 3 tables. The second page stays unused.
-  (void) l2;
-  l1[0] = pa | 3;
-  l1[2] = 0x80000000ULL | attrs | 1;
-  l1[3] = 0xc0000000ULL | attrs | 1;
-  for (uint32_t t = 0; t < kDpuSlots * kDpuSlotTables; ++t) l1[(kDpuWindow >> 21) + t] = (pa + (2 + t) * 4096ULL) | 3;
+  // L1[0] -> L2[0] (0x00000000..0x3fffffff), L1[1] -> L2[1] (0x40000000..0x7fffffff),
+  // L1[2..3] -> 1 GiB identity blocks (0x80000000..0xffffffff, preserving sheng splash 0xb8000000..0xbab00000).
+  l1[0] = page (1) | 3ULL;
+  l1[1] = page (2) | 3ULL;
+  l1[2] = 0x80000000ULL | attrs | 1ULL;
+  l1[3] = 0xc0000000ULL | attrs | 1ULL;
+  for (uint32_t t = 0; t < kDpuSlots * kDpuSlotTables; ++t) {
+    const uint32_t va = kDpuWindow + t * (1U << 21);
+    const unsigned l1Idx = dpuSmmuL1Index (va);
+    const unsigned l2Idx = dpuSmmuL2Index (va);
+    l1[(1U + l1Idx) * 512U + l2Idx] = page (kDpuSmmuL3StartPage + t) | 3ULL;
+  }
   dpuClean (l1, bytes);
   const uint32_t old[5] = {read32 (cb, 0x20), read32 (cb, 0x24), read32 (cb, 0x10), read32 (cb, 0x30), read32 (cb, 0x38)};
   gDpuLiveCb = cb;
+  const uint32_t tcr2Val = (outputSize < 5U ? outputSize : 5U) | (7U << 15);
   write32 (cb, 0x20, static_cast<uint32_t> (pa)); write32 (cb, 0x24, static_cast<uint32_t> (pa >> 32));
-  // TCR2 (PASIZE bits 2:0, SEP bits 17:15): 48-bit output and SEP 7 (the sign extension comes from the upstream address, as arm-smmu's AArch64 contexts set it). SEP 0 takes
-  // IA[31] as the sign bit, so every address with bit 31 set but zero above it (the display's own framebuffer at 0xb90f7500: i564, and the
-  // first fetch of every earlier try) is out of TTBR0's range and faults at level 0.
-  write32 (cb, 0x10, 5U | (7U << 15));
+  // TCR2 (PASIZE bits 2:0, SEP bits 17:15): SEP=7 zero-extends upstream 32-bit addresses so 0x80000000..0xffffffff
+  // stay in TTBR0's 32-bit range (avoiding level-0 sign-extension faults on splash fetches).
+  write32 (cb, 0x10, tcr2Val);
   write32 (cb, 0x30, 32U | (1U << 23));               // T0SZ 32, non-cacheable walks, 4 KiB granule, no TTBR1
   write32 (cb, 0x38, 0x44);                           // MAIR attribute 0: normal non-cacheable
   __asm__ volatile ("dsb sy" ::: "memory");
@@ -395,7 +453,16 @@ static void dpuEnable (uintptr_t smmu, uintptr_t cb, uint32_t bank, uint32_t old
     c[4] = read32 (cb, 0x60); c[5] = read32 (cb, 0x64); c[6] = read32 (cb, 0x68);
     undo (0xdead0005U); return;
   }
-  gDpuTables = l1; gDpuCb = cb;
+  gDpuSmmuBase = smmu;
+  gDpuTables = l1;
+  gDpuCb = cb;
+  gDpuBank = bank;
+  gDpuSmrSlot = smrSlot;
+  gDpuSmrValue = smrVal;
+  gDpuL1Pa = pa;
+  gDpuOutputSize = outputSize < 5U ? outputSize : 5U;
+  gDpuColdBind = false;
+  bzero (gDpuSlotPages, sizeof (gDpuSlotPages));
   native_ufs_dpu_state = 0x80000000U | bank;
 }
 static uintptr_t gExtraSmmu, gExtraCb;
@@ -1200,7 +1267,7 @@ static bool enableUfsStage1Coherent (uint64_t probePhys)
   if (!ufsSmmuSupports36BitStage1 (idr0, idr2, &tcr2)) return false;
   IOBufferMemoryDescriptor *tbl = IOBufferMemoryDescriptor::inTaskWithOptions (
     kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
-    static_cast<IOOptionBits> (kIOMemoryMapperNone), 4096, 4096);
+    static_cast<IOOptionBits> (kIOMemoryMapperNone), round_page (4096), PAGE_SIZE);
   if (!tbl) return false;
   uint64_t *l1 = static_cast<uint64_t *> (tbl->getBytesNoCopy ());
   IOByteCount segLen = 0;
@@ -1287,7 +1354,7 @@ static bool probeUfsCoherence (unsigned regionSlots, unsigned entries, bool wide
   }
   IOBufferMemoryDescriptor *dma = IOBufferMemoryDescriptor::inTaskWithOptions (
     kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
-    static_cast<IOOptionBits> (kIOMemoryMapperNone), 4096, 4096);
+    static_cast<IOOptionBits> (kIOMemoryMapperNone), round_page (4096), PAGE_SIZE);
   uint8_t *probe = dma ? static_cast<uint8_t *> (dma->getBytesNoCopy ()) : nullptr;
   IOByteCount segLen = 0;
   const uint64_t phys = dma ? dma->getPhysicalSegment (0, &segLen, kIOMemoryMapperNone) : 0;
@@ -1386,6 +1453,29 @@ extern "C" int native_ufs_ah8_control (int set, int value)
   return 0;
 }
 
+// Runtime-only WriteBooster flag enablement (WriteBooster.h). Gated by native-ufs-wb (default 1; 0 disables).
+extern "C" uint64_t native_ufs_wb_report[12] = {};
+static void hostConfigureWriteBooster (void)
+{
+  uint32_t wbWanted = 1;
+  PE_parse_boot_argn ("native-ufs-wb", &wbWanted, sizeof (wbWanted));
+  ufsWbConfigure (
+    native_ufs_wb_report,
+    wbWanted != 0U,
+    [] (uint8_t *dst, uint32_t cap, uint32_t *outLen) -> int {
+      return hostQueryReadDescSafe (0x00, 0, dst, cap, outLen);
+    },
+    [] (uint8_t idn, uint32_t *val) -> int {
+      return hostQueryReadSafe (0x03, idn, val);
+    },
+    [] (uint8_t idn, uint32_t *val) -> int {
+      return hostQueryReadSafe (0x05, idn, val);
+    },
+    [] (uint8_t idn) -> int {
+      return hostQuerySetWbFlagSafe (idn);
+    });
+}
+
 // The request list on a write-combined page of its own (RootTransportLayout.h): every entry serves a slot, and region A's slots use
 // entries 0..n-1. With 32 entries and region A's 16 slots, region B adds slots 16..31. Any refusal (allocation, address beyond the
 // stream's bypass width or 32 bits without 64-bit addressing, mapping) keeps region A's list and entries 0, 2, ...
@@ -1405,19 +1495,20 @@ static bool hostReachable (uint64_t phys, uint64_t bytes, bool wide)
 }
 static IOBufferMemoryDescriptor *hostContiguous (uint32_t bytes, IOOptionBits cache, bool wide, uint8_t **virt, uint64_t *phys)
 {
+  const vm_size_t allocBytes = round_page (static_cast<vm_size_t> (bytes));
   IOBufferMemoryDescriptor *dma = IOBufferMemoryDescriptor::inTaskWithOptions (
     kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
-    static_cast<IOOptionBits> (kIOMemoryMapperNone) | cache, bytes, 4096);
+    static_cast<IOOptionBits> (kIOMemoryMapperNone) | cache, allocBytes, PAGE_SIZE);
   if (!dma) return nullptr;
   IOByteCount contiguous = 0;
   *virt = static_cast<uint8_t *> (dma->getBytesNoCopy ());
   *phys = dma->getPhysicalSegment (0, &contiguous, kIOMemoryMapperNone);
-  if (!*virt || !*phys || (*phys & 4095) || contiguous < bytes || !hostReachable (*phys, bytes, wide)) {
+  if (!*virt || !*phys || (*phys & (PAGE_SIZE - 1)) || contiguous < allocBytes || !hostReachable (*phys, allocBytes, wide)) {
     dma->release ();
     return nullptr;
   }
-  bzero (*virt, bytes);
-  cacheCivac (*virt, bytes);
+  bzero (*virt, allocBytes);
+  cacheCivac (*virt, allocBytes);
   return dma;
 }
 static void hostSlotsUpgrade (unsigned regionSlots, unsigned entries, bool wide, bool useWc)
@@ -1512,17 +1603,18 @@ static bool hostBringUp (const char **why)
   for (unsigned attempt = 0; attempt < 3 && !gHost.virt; ++attempt) {
     const uint32_t bytes = sizes[attempt];
     if (counts[attempt] > slots && counts[attempt] > 1) continue;
+    const vm_size_t allocBytes = round_page (static_cast<vm_size_t> (bytes));
     IOBufferMemoryDescriptor *dma = IOBufferMemoryDescriptor::inTaskWithOptions (
       kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
       static_cast<IOOptionBits> (kIOMemoryMapperNone),
-      bytes, 4096);
+      allocBytes, PAGE_SIZE);
     if (!dma) continue;
     uint8_t *virt = static_cast<uint8_t *> (dma->getBytesNoCopy ());
     IOByteCount contiguous = 0;
     uint64_t phys = dma->getPhysicalSegment (0, &contiguous, kIOMemoryMapperNone);
     gRootDiagnostic.dma = phys;
     gRootDiagnostic.contiguous = contiguous;
-    if (!virt || !phys || (phys & 4095) || contiguous < bytes || (!wide && phys + bytes > 0x100000000ULL)) {
+    if (!virt || !phys || (phys & (PAGE_SIZE - 1)) || contiguous < allocBytes || (!wide && phys + allocBytes > 0x100000000ULL)) {
       dma->release ();
       continue;
     }
@@ -1576,7 +1668,7 @@ static bool hostBringUp (const char **why)
     }
     IOBufferMemoryDescriptor *tables = IOBufferMemoryDescriptor::inTaskWithOptions (
       kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
-      static_cast<IOOptionBits> (kIOMemoryMapperNone), 8192, 4096);
+      static_cast<IOOptionBits> (kIOMemoryMapperNone), round_page (8192), PAGE_SIZE);
     // XNU splits IOBufferMemoryDescriptor into <= MAX_UPL_SIZE_BYTES (64 MiB) ioPLBlock UPLs,
     // so a single getPhysicalSegment(0, &segLen, kIOMemoryMapperNone) caps segLen at 64 MiB even
     // when the entire allocation is physically contiguous. Walk every segment up to allocBytes
@@ -1711,10 +1803,10 @@ static bool hostBringUp (const char **why)
     // 0x80000000..0xffffffff as it was (two 1 GiB identity blocks, so the boot loader's scanout at 0xb8000000 carries on unchanged) and adds
     // kDpuSlots windows of kDpuSlotBytes at kDpuWindow for the compositor's surfaces, filled by native_ufs_dpu_map. Undone at once when the
     // bank does not take the table or a check translation of 0xb8000000 does not come back identical.
-    const uint32_t found = native_ufs_dpu_smmu[4], bank = found >> 16;
+    const uint32_t found = native_ufs_dpu_smmu[4], smrSlot = found & 0xffffU, bank = found >> 16;
     if (scanout && found != 0xffffffffU && bank < banks && ((native_ufs_dpu_smmu[6] >> 16) & 3) == 0 && !(native_ufs_dpu_smmu[9] & 1) &&
         ((native_ufs_dpu_smmu[7] >> 16) & 3) == 1) {
-      dpuEnable (s, s + (pages + bank) * 4096, bank, native_ufs_dpu_smmu[9]);
+      dpuEnable (s, s + (pages + bank) * 4096, bank, smrSlot, native_ufs_dpu_smmu[5], native_ufs_dpu_smmu[9]);
     } else if (scanout) {
       native_ufs_dpu_state = 0xdead0001U;
     }
@@ -1779,6 +1871,7 @@ static bool hostBringUp (const char **why)
       }
       hostEnableInterrupt ();
       hostConfigureAutoHibern8 ();
+      hostConfigureWriteBooster ();
       return true;
     }
     if (gHost.poisoned) break;
@@ -1997,6 +2090,17 @@ extern "C" int native_ufs_rpmb_scsi (const uint8_t *cdb, uint32_t cdb_len, int d
   return hostRpmbScsi (cdb, cdb_len, static_cast<unsigned> (direction), buf, bytes, scsi_status) == kIOReturnSuccess ? 0 : -1;
 }
 
+// Non-quarantining shared QSEE RPMB pass-through (LU 0xC4, SECURITY PROTOCOL IN/OUT 0xEC/0x0001).
+extern "C" int native_ufs_rpmb_info (uint32_t *sectors512, uint32_t *rel_wr_count)
+{
+  return hostRpmbInfo (sectors512, rel_wr_count);
+}
+
+extern "C" int native_ufs_rpmb_transfer (int to_device, void *buf, uint32_t frames)
+{
+  return hostRpmbTransfer (to_device != 0, buf, frames);
+}
+
 // ---- Read-only access to other partitions, by GPT name ------------------------------------------------------------
 // The firmware the board's own boot stages left on the modem partition is read from there (the audio DSP's images), so it never has to be
 // part of the boot image. Nothing here writes: only reads of 4096-byte blocks of the LUN the name was found on.
@@ -2023,21 +2127,126 @@ extern "C" uint32_t native_ufs_dpu_live (unsigned reg)
 }
 
 // Points slot (0 .. kDpuSlots-1) of the display's window at count 4 KiB pages and returns the slot's address for the display, 0 when
-// translation is off or the pages do not fit. The caller makes sure the display is not fetching from the slot while it changes.
+// translation is off or the pages do not fit. Uses per-range TLBIVA for <= 256 pages and TLBIALL for larger mappings.
 extern "C" uint32_t native_ufs_dpu_map (unsigned slot, const uint64_t *pages, unsigned count)
 {
-  if (!gDpuTables || slot >= kDpuSlots || count > kDpuSlotBytes / 4096) return 0;
-  uint64_t *l3 = gDpuTables + 1024 + static_cast<size_t> (slot) * kDpuSlotTables * 512;
+  if (!gDpuTables || !gDpuLock || !gDpuCb || slot >= kDpuSlots || count > kDpuSmmuSlotPages) return 0;
+  if (count && !pages) return 0;
+  uint64_t *l3 = gDpuTables + dpuSmmuSlotL3WordOffset (slot);
   const uint64_t attrs = (1ULL << 10) | (1ULL << 6);
-  for (unsigned i = 0; i < kDpuSlotTables * 512; ++i) {
-    if (i < count && (pages[i] & 0xfff)) return 0;
-    l3[i] = i < count ? (pages[i] | attrs | 3) : 0;
+  for (unsigned i = 0; i < count; ++i) {
+    if (!pages[i] || (pages[i] & 0xfffULL)) return 0;
   }
-  dpuClean (l3, kDpuSlotTables * 4096);
   IOLockLock (gDpuLock);
-  const bool synced = dpuTlbFlush (gDpuCb);
+  const uint32_t prevPages = gDpuSlotPages[slot];
+  const uint32_t touchPages = count > prevPages ? count : prevPages;
+  for (unsigned i = 0; i < count; ++i) {
+    l3[i] = pages[i] | attrs | 3ULL;
+  }
+  for (unsigned i = count; i < prevPages; ++i) {
+    l3[i] = 0;
+  }
+  if (touchPages) {
+    dpuClean (l3, static_cast<size_t> (touchPages) * sizeof (uint64_t));
+  }
+  const uint32_t iova = kDpuWindow + slot * kDpuSlotBytes;
+  const bool synced = dpuTlbFlushRange (gDpuCb, iova, touchPages);
+  gDpuSlotPages[slot] = count;
   IOLockUnlock (gDpuLock);
-  return synced ? kDpuWindow + slot * kDpuSlotBytes : 0;
+  return synced ? iova : 0;
+}
+
+// Kernel-owned concurrent writeback slot mapping (slot 12, RW). Passing nullptr unmaps the slot.
+extern "C" uint32_t native_ufs_dpu_writeback (IOBufferMemoryDescriptor *memory)
+{
+  if (!gDpuTables || !gDpuLock || !gDpuCb) return 0;
+  constexpr unsigned slot = kDpuSmmuWritebackSlot;
+  const uint64_t length = memory ? memory->getLength () : 0;
+  if (memory && (!length || length > kDpuSlotBytes || (length & (PAGE_SIZE - 1)))) return 0;
+  uint64_t *l3 = gDpuTables + dpuSmmuSlotL3WordOffset (slot);
+  constexpr uint64_t attrs = (3ULL << 53) | (1ULL << 10) | (1ULL << 6) | 3ULL;
+  const size_t tableBytes = static_cast<size_t> (kDpuSlotTables) * 4096U;
+  uint64_t *table = static_cast<uint64_t *> (IOMalloc (tableBytes));
+  if (!table) return 0;
+  bzero (table, tableBytes);
+  const uint32_t pageCount = static_cast<uint32_t> (length / 4096U);
+  for (uint32_t i = 0; i < pageCount; ++i) {
+    IOByteCount segLen = 0;
+    const uint64_t pa = memory->getPhysicalSegment (static_cast<IOByteCount> (i) * 4096U, &segLen, kIOMemoryMapperNone);
+    if (segLen < 4096U || !pa || (pa & 4095ULL)) {
+      IOFree (table, tableBytes);
+      return 0;
+    }
+    table[i] = pa | attrs;
+  }
+  IOLockLock (gDpuLock);
+  const uint32_t prevPages = gDpuSlotPages[slot];
+  const uint32_t touchPages = pageCount > prevPages ? pageCount : prevPages;
+  memcpy (l3, table, tableBytes);
+  dpuClean (l3, tableBytes);
+  const uint32_t iova = kDpuWindow + slot * kDpuSlotBytes;
+  const bool synced = dpuTlbFlushRange (gDpuCb, iova, touchPages);
+  gDpuSlotPages[slot] = pageCount;
+  IOLockUnlock (gDpuLock);
+  IOFree (table, tableBytes);
+  return synced ? iova : 0;
+}
+
+// Expose read-only L3 PTE leaves for a scanout slot IOVA for per-page SMMU alias audits.
+// Never exposes the writeback slot or non-slot/firmware mappings.
+extern "C" const uint64_t *native_ufs_dpu_scanout_leaves (uint32_t iova)
+{
+  if (!gDpuTables || iova < kDpuWindow || (iova - kDpuWindow) % kDpuSlotBytes) return nullptr;
+  const unsigned slot = (iova - kDpuWindow) / kDpuSlotBytes;
+  if (slot >= kDpuSlots || slot == kDpuSmmuWritebackSlot) return nullptr;
+  return gDpuTables + dpuSmmuSlotL3WordOffset (slot);
+}
+
+// Verify or re-arm the display SMMU context bank after a display power cycle.
+extern "C" bool native_ufs_dpu_smmu_rearm (void)
+{
+  if (!gDpuSmmuBase || !gDpuCb || !gDpuTables || !gDpuL1Pa || !gDpuLock) return false;
+  IOLockLock (gDpuLock);
+  const uint32_t smr = read32 (gDpuSmmuBase, 0x800 + gDpuSmrSlot * 4);
+  const uint32_t s2cr = read32 (gDpuSmmuBase, 0xc00 + gDpuSmrSlot * 4);
+  const uint32_t sctlr = read32 (gDpuCb, 0x0);
+  const uint32_t ttbrLo = read32 (gDpuCb, 0x20);
+  bool ok = (smr == gDpuSmrValue && (s2cr & 0x300ffU) == gDpuBank &&
+             (sctlr & 1U) && ttbrLo == static_cast<uint32_t> (gDpuL1Pa));
+  if (!ok) {
+    write32 (gDpuSmmuBase, 0x1800 + gDpuBank * 4, 1U);        // CBA2R: VA64
+    write32 (gDpuSmmuBase, 0x1000 + gDpuBank * 4, 1U << 16);  // CBAR: S1_TRANS_S2BYPASS
+    write32 (gDpuSmmuBase, 0xc00 + gDpuSmrSlot * 4, gDpuBank);
+    write32 (gDpuSmmuBase, 0x800 + gDpuSmrSlot * 4, gDpuSmrValue);
+    write32 (gDpuCb, 0x20, static_cast<uint32_t> (gDpuL1Pa));
+    write32 (gDpuCb, 0x24, static_cast<uint32_t> (gDpuL1Pa >> 32));
+    write32 (gDpuCb, 0x10, gDpuOutputSize | (7U << 15));
+    write32 (gDpuCb, 0x30, 32U | (1U << 23));
+    write32 (gDpuCb, 0x38, 0x44U);
+    __asm__ volatile ("dsb sy" ::: "memory");
+    const uint32_t fsr = read32 (gDpuCb, 0x58);
+    if (fsr & (1U << 30)) write32 (gDpuCb, 0x8, 1U);
+    if (fsr & kDpuFaults) write32 (gDpuCb, 0x58, fsr);
+    (void) dpuTlbFlush (gDpuCb);
+    write32 (gDpuCb, 0x0, 1U | (1U << 5) | (1U << 6));
+    __asm__ volatile ("dsb sy; isb" ::: "memory");
+    ok = (read32 (gDpuCb, 0x0) & 1U) != 0U &&
+         read32 (gDpuCb, 0x20) == static_cast<uint32_t> (gDpuL1Pa);
+    if (ok) ++gDpuTlbStats[2];
+  }
+  IOLockUnlock (gDpuLock);
+  return ok;
+}
+
+extern "C" void native_ufs_dpu_smmu_info (uint32_t out[6])
+{
+  if (!out) return;
+  out[0] = kDpuSlots;
+  out[1] = kDpuSlotBytes;
+  out[2] = gDpuColdBind ? 1U : 0U;
+  out[3] = gDpuTlbStats[0]; // range TLBIVA count
+  out[4] = gDpuTlbStats[1]; // full TLBIALL count
+  out[5] = gDpuTlbStats[2]; // rearm count
 }
 
 extern "C" int native_ufs_part_find (const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks)

@@ -64,7 +64,7 @@ void ufs_test_reset(Callback cb, uint64_t physical) {
   gHost={memory,physical,true,false,0,nullptr}; gRootDiagnostic=UfsRootDiagnostics{};
   gStoreOpen=gLogOpen=false; gStoreFirst=gStoreBlocks=gLogFirst=gLogBlocks=0;
   hostSlotGeometryRegionA(kRegionSlots); hostSlotsInit(kRegionSlots,nullptr); gHostPanic=false; gOutstanding=0;
-  gUfsCoherent=false;
+  gUfsCoherent=false; gRpmbState=0;
 }
 void ufs_test_slots(unsigned count) { hostSlotGeometryRegionA(count); hostSlotsInit(count,nullptr); }
 unsigned ufs_test_slot_count() { return gSlotCount; }
@@ -95,6 +95,8 @@ uint32_t ufs_test_sync() { return hostSyncCache(); }
 uint32_t ufs_test_nop() {
   return hostNop();
 }
+uint32_t ufs_test_rpmb_info(uint32_t *sectors512, uint32_t *relWrCount) { return hostRpmbInfo(sectors512, relWrCount); }
+uint32_t ufs_test_rpmb_transfer(int toDevice, void *buf, uint32_t frames) { return hostRpmbTransfer(toDevice != 0, buf, frames); }
 }
 template <class Swap> bool ufs_test_restart_queue(Swap swap) { const char *why=nullptr; const bool ok=hostRestartQueue(&why,swap); return ok && !why; }
 extern "C" {

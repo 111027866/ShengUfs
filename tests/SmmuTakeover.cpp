@@ -160,5 +160,22 @@ int main()
     reset(); leave(5,0x60,69,0); for (unsigned k=0;k<8;++k) leave(10+k,0x100+k,68-k,1); assert(dedicated().error);
     for (unsigned k=0;k<8;++k) assert(rd((128+68-k)*4096)==1);
   }
-  puts("PASS: SMMU geometry/conflicts, VA64 high-DMA regression, full-range width limits, ordered configuration, reuse/repair, blocked-write refusal, Stage-1 36-bit WB-IS identity helpers, and UFS AHIT");
+  // 16K-aligned DPU SMMU 16 x 64 MiB slot table sizing & L1/L2/L3 indexing.
+  {
+    assert(kDpuSmmuSlots == 16U && kDpuSmmuSlotBytes == (64U << 20) && kDpuSmmuSlotTables == 32U);
+    assert(kDpuSmmuTablePages == 3U + 16U * 32U && kDpuSmmuTablePages == 515U);
+    const size_t bytes4k = dpuSmmuTableBytes(4096U);
+    const size_t bytes16k = dpuSmmuTableBytes(16384U);
+    assert(bytes4k == 515U * 4096U && (bytes4k % 4096U) == 0U);
+    assert(bytes16k == 516U * 4096U && (bytes16k % 16384U) == 0U && bytes16k >= bytes4k);
+    // Slot 0 starts at 0x10000000 (L1[0], L2[128]), slot 11 ends at 0x40000000, slot 12 starts at 0x40000000 (L1[1], L2[0]).
+    assert(dpuSmmuL1Index(kDpuSmmuWindow) == 0U && dpuSmmuL2Index(kDpuSmmuWindow) == 128U);
+    const uint32_t slot12Va = kDpuSmmuWindow + 12U * kDpuSmmuSlotBytes;
+    assert(slot12Va == 0x40000000U && dpuSmmuL1Index(slot12Va) == 1U && dpuSmmuL2Index(slot12Va) == 0U);
+    const uint32_t slot15End = kDpuSmmuWindow + kDpuSmmuSlots * kDpuSmmuSlotBytes;
+    assert(slot15End == 0x50000000U && slot15End < 0x80000000U); // splash identity blocks at 0x80000000..0xffffffff untouched
+    assert(dpuSmmuSlotL3WordOffset(0U) == 3U * 512U);
+    assert(dpuSmmuSlotL3WordOffset(15U) == (3U + 15U * 32U) * 512U);
+  }
+  puts("PASS: SMMU geometry/conflicts, VA64 high-DMA regression, full-range width limits, ordered configuration, reuse/repair, blocked-write refusal, Stage-1 36-bit WB-IS identity helpers, UFS AHIT, and 16K-aligned DPU SMMU layout");
 }
