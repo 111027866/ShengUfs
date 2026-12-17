@@ -19,6 +19,11 @@ static bool dataAcquired;     // a data area was taken back from the device (the
 static bool released;
 static bool snoops;           // the device's DMA sees the CPU caches (the memory image itself), as a WB-IS stream of a coherent master
 static bool staleCommand;     // a doorbell rang while the device's memory did not hold the command: it fetches zeros and never answers
+static std::vector<uint8_t> rpmbOut, rpmbIn;
+static uint8_t rpmbLastCdb[12];
+static uint32_t rpmbLastExpected;
+static unsigned rpmbUaLeft, rpmbTurCount;
+static std::array<std::vector<uint8_t>,3> rpmbDescs; // 0: device, 1: geometry, 2: RPMB unit
 
 static uint64_t io(unsigned op,uint64_t address,uint64_t value,void *bytes)
 {
@@ -53,13 +58,38 @@ static uint64_t io(unsigned op,uint64_t address,uint64_t value,void *bytes)
       if (cmd[0]==1 && cmd[16]==0x2a) {                 // WRITE(10): keep what the data area held
         const uint32_t n=uint32_t(cmd[23])<<8|cmd[24];
         written.assign(device.data()+ufsSlotDataOffset(slot),device.data()+ufsSlotDataOffset(slot)+n*4096);
+      } else if (cmd[0]==1 && cmd[2]==kRpmbLun && cmd[16]==0xb5) { // SECURITY PROTOCOL OUT
+        memcpy(rpmbLastCdb, cmd+16, 12);
+        rpmbLastExpected=loadBe32(cmd+12);
+        rpmbOut.assign(device.data()+ufsSlotDataOffset(slot), device.data()+ufsSlotDataOffset(slot)+rpmbLastExpected);
+      } else if (cmd[0]==1 && cmd[2]==kRpmbLun && cmd[16]==0xa2) { // SECURITY PROTOCOL IN
+        memcpy(rpmbLastCdb, cmd+16, 12);
+        rpmbLastExpected=loadBe32(cmd+12);
+        if (rpmbIn.size()>=rpmbLastExpected) memcpy(device.data()+ufsSlotDataOffset(slot), rpmbIn.data(), rpmbLastExpected);
+      } else if (cmd[0]==1 && cmd[2]==kRpmbLun && cmd[16]==0x00) {
+        ++rpmbTurCount;
+      } else {
+        memset(device.data()+ufsSlotDataOffset(slot),0x7b+slot,kDataMax);   // a write leaves its buffer
       }
-      if (!(cmd[0]==1 && cmd[16]==0x2a)) memset(device.data()+ufsSlotDataOffset(slot),0x7b+slot,kDataMax);   // a write leaves its buffer
       *reinterpret_cast<uint32_t *>(device.data()+ufsSlotUtrdOffset(slot)+8)=0;
       if (fault==Fault::Empty) return 0;
       memcpy(rsp,cmd,32); rsp[0]=cmd[0]+0x20; rsp[1]=0;
       if (cmd[0]==1) putBe32(rsp+12,0);
-      if (cmd[0]==0x16) putBe32(rsp+20,0x11);
+      if (cmd[0]==0x16 && cmd[12]==1) { // READ DESCRIPTOR
+        const std::vector<uint8_t> *d = cmd[13]==0x00 ? &rpmbDescs[0] : cmd[13]==0x07 ? &rpmbDescs[1] : (cmd[13]==0x02 && cmd[14]==kRpmbLun) ? &rpmbDescs[2] : nullptr;
+        if (d && !d->empty()) {
+          rsp[10]=uint8_t(d->size()>>8); rsp[11]=uint8_t(d->size());
+          memcpy(rsp+32, d->data(), d->size());
+        } else {
+          rsp[6]=0xfe;
+        }
+      } else if (cmd[0]==0x16) {
+        putBe32(rsp+20,0x11);
+      }
+      if (cmd[0]==1 && cmd[2]==kRpmbLun && rpmbUaLeft) {
+        --rpmbUaLeft;
+        rsp[7]=2; rsp[11]=20; rsp[33]=18; rsp[34]=0x70; rsp[36]=6; rsp[46]=0x29; rsp[47]=0;
+      }
       if (fault==Fault::Type) rsp[0]=0x3f;
       if (fault==Fault::Tag) ++rsp[3];
       if (fault==Fault::Lun) ++rsp[2];
@@ -89,6 +119,10 @@ static uint64_t io(unsigned op,uint64_t address,uint64_t value,void *bytes)
 static void reset(Fault f=Fault::None)
 {
   snoops=staleCommand=false;
+  rpmbOut.clear(); rpmbIn.clear(); memset(rpmbLastCdb,0,sizeof(rpmbLastCdb)); rpmbLastExpected=0; rpmbUaLeft=0; rpmbTurCount=0;
+  rpmbDescs[0].assign(20,0); rpmbDescs[0][0]=20; rpmbDescs[0][1]=0x00; rpmbDescs[0][16]=0x04; rpmbDescs[0][17]=0x00; // UFS 4.0
+  rpmbDescs[1].assign(24,0); rpmbDescs[1][0]=24; rpmbDescs[1][1]=0x07; rpmbDescs[1][23]=32; // bRPMB_ReadWriteSize = 32
+  rpmbDescs[2].assign(20,0); rpmbDescs[2][0]=20; rpmbDescs[2][1]=0x02; rpmbDescs[2][19]=128; // 128 * 128 KiB = 16 MiB = 32768 sectors
   fault=f; device.fill(0); registers.fill(0); now=0; writes=releases=0; released=false; dataAcquired=false;
   registers[0x34/4]=1; registers[0x30/4]=15; registers[0x60/4]=1;
   ufs_test_reset(io,0x8cb5e9000);
@@ -275,6 +309,39 @@ int main()
     reset(Fault::Fatal);
     assert(ufs_test_read_runs(0,runs,3)!=0 && ufs_test_poisoned());
   }
+  // Non-quarantining QSEE RPMB pass-through (LU 0xC4, SECURITY PROTOCOL IN/OUT 0xEC/0x0001).
+  {
+    static constexpr uint32_t kPool = (1U << (kRegionSlots - 1)) - 1;
+    uint32_t sectors=0, rel=0;
+    reset(); rpmbUaLeft=1;
+    assert(ufs_test_rpmb_info(&sectors,&rel)==0 && sectors==32768U && rel==32U && rpmbTurCount==2);
+    assert(!ufs_test_poisoned() && ufs_test_free_slots()==kPool);
+    // Security Protocol OUT (0xB5) and IN (0xA2) framing with UNIT ATTENTION retry.
+    std::vector<uint8_t> tx(1024), rx(1024, 0xa5);
+    for (size_t i=0;i<tx.size();++i) tx[i]=uint8_t(i*7+3);
+    rpmbUaLeft=1;
+    assert(ufs_test_rpmb_transfer(1, tx.data(), 2)==0 && rpmbOut==tx && rpmbUaLeft==0);
+    const uint8_t spo[12]={0xb5,0xec,0x00,0x01,0,0,0x00,0x00,0x04,0x00,0,0};
+    assert(memcmp(rpmbLastCdb, spo, 12)==0 && rpmbLastExpected==1024U);
+    rpmbIn.resize(1024); for (size_t i=0;i<rpmbIn.size();++i) rpmbIn[i]=uint8_t(i*13+5);
+    assert(ufs_test_rpmb_transfer(0, rx.data(), 2)==0 && rx==rpmbIn);
+    const uint8_t spi[12]={0xa2,0xec,0x00,0x01,0,0,0x00,0x00,0x04,0x00,0,0};
+    assert(memcmp(rpmbLastCdb, spi, 12)==0 && rpmbLastExpected==1024U);
+    // Bounds validation: 0 or > 256 frames rejected before touching the controller.
+    const unsigned before=writes;
+    assert(ufs_test_rpmb_transfer(1, tx.data(), 0)==kIOReturnBadArgument);
+    assert(ufs_test_rpmb_transfer(1, tx.data(), 257)==kIOReturnBadArgument);
+    assert(writes==before);
+    // RPMB errors (including timeout & check condition) NEVER quarantine the root UFS host.
+    for (Fault f : {Fault::CheckCondition, Fault::Residual, Fault::Tag, Fault::Timeout}) {
+      reset(f);
+      rx.assign(512, 0xa5);
+      assert(ufs_test_rpmb_transfer(0, rx.data(), 1)!=0);
+      assert(!ufs_test_poisoned() && gHost.ready && std::all_of(rx.begin(),rx.end(),[](uint8_t x){return x==0xa5;}));
+      fault=Fault::None;
+      assert(ufs_test_read(0, 1, 8, out.data())==0 && !ufs_test_poisoned());
+    }
+  }
   puts("PASS: command slots: per-slot entry, descriptor, tag and data; pool; busy and task-set-full retries; panic slot; one-slot fallback");
-  puts("PASS: actual command/queue path; malformed DMA responses, bounds, short reads, sense, quarantine, queue refusal and full-width DMA");
+  puts("PASS: actual command/queue path; malformed DMA responses, bounds, short reads, sense, quarantine, queue refusal, full-width DMA, and non-quarantining RPMB");
 }

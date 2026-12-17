@@ -195,3 +195,35 @@ static inline uint32_t ufsAhitDecodeMs (uint32_t reg)
   if (scale == 1U) return timer / 100U;
   return timer / 1000U;
 }
+
+// Display SMMU (apps_smmu display context bank) 16 x 64 MiB slot layout:
+// Page 0 = L1, Page 1 = L2[0] (0x00000000..0x3fffffff), Page 2 = L2[1] (0x40000000..0x7fffffff),
+// Pages 3..514 = 512 L3 tables (16 slots x 32 tables x 2 MiB = 1 GiB at 0x10000000..0x50000000).
+// L1[2] and L1[3] remain 1 GiB identity blocks (0x80000000..0xffffffff), preserving board splash regions
+// (including sheng 0xb8000000..0xbab00000). Backing buffer size & alignment round up to CPU PAGE_SIZE.
+static constexpr uint32_t kDpuSmmuWindow = 0x10000000U;
+static constexpr uint32_t kDpuSmmuSlots = 16U;
+static constexpr uint32_t kDpuSmmuSlotBytes = 64U << 20;
+static constexpr uint32_t kDpuSmmuSlotTables = kDpuSmmuSlotBytes >> 21; // 32 L3 tables per slot
+static constexpr uint32_t kDpuSmmuSlotPages = kDpuSmmuSlotBytes >> 12;  // 16384 4 KiB pages per slot
+static constexpr uint32_t kDpuSmmuL3StartPage = 3U;                    // page 0=L1, 1=L2[0], 2=L2[1]
+static constexpr uint32_t kDpuSmmuTablePages = kDpuSmmuL3StartPage + kDpuSmmuSlots * kDpuSmmuSlotTables; // 515
+static constexpr uint32_t kDpuSmmuWritebackSlot = 12U;
+static constexpr uint32_t kDpuSmmuTlbRangeLimit = 256U;                // <= 256 pages use per-page TLBIVA
+
+static_assert (uint64_t (kDpuSmmuWindow) + uint64_t (kDpuSmmuSlots) * kDpuSmmuSlotBytes <= 0x80000000ULL,
+               "DPU SMMU window must stay below 0x80000000 identity blocks");
+
+static inline constexpr size_t dpuSmmuTableBytes (size_t cpuPageSize)
+{
+  const size_t align = (cpuPageSize >= 4096U && (cpuPageSize & (cpuPageSize - 1U)) == 0U) ? cpuPageSize : 4096U;
+  const size_t raw = static_cast<size_t> (kDpuSmmuTablePages) * 4096U;
+  return (raw + align - 1U) & ~(align - 1U);
+}
+
+static inline constexpr unsigned dpuSmmuL1Index (uint32_t va) { return va >> 30; }
+static inline constexpr unsigned dpuSmmuL2Index (uint32_t va) { return (va >> 21) & 511U; }
+static inline constexpr size_t dpuSmmuSlotL3WordOffset (unsigned slot)
+{
+  return (static_cast<size_t> (kDpuSmmuL3StartPage) + static_cast<size_t> (slot) * kDpuSmmuSlotTables) * 512U;
+}
